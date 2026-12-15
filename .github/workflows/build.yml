@@ -1,0 +1,60 @@
+name: Build Release Artifacts
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-macos:
+    name: Build macOS (Swift/AppKit)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OrbPet.app and package zip
+        run: ./build.sh --zip
+
+      - name: Run macOS headless selftest
+        run: ./OrbPet.app/Contents/MacOS/OrbPet --selftest
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrbPet-macos
+          path: dist/OrbPet-macos.zip
+
+  build-windows:
+    name: Build Windows (Win32 Go)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Run Go core unit tests and vet
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test -v ./...
+          go vet ./...
+
+      - name: Build Windows portable package
+        shell: pwsh
+        run: .\build-windows.ps1 -Arch amd64
+
+      - name: Run Windows headless selftest
+        shell: pwsh
+        run: .\dist\OrbPet-windows-amd64\OrbPet.exe --selftest
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrbPet-windows-amd64
+          path: dist/OrbPet-windows-amd64.zip

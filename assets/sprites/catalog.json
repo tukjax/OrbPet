@@ -1,0 +1,52 @@
+{
+  "cellSize": 256,
+  "cols": 24,
+  "rows": 6,
+  "fps": 24,
+  "rowNames": [
+    "down",
+    "rightdown",
+    "rightup",
+    "downWalk",
+    "rightdownWalk",
+    "rightupWalk"
+  ],
+  "skins": [
+    {
+      "id": "starlight_orb",
+      "name": "星核球",
+      "image": "starlight_orb.png",
+      "cellSize": 256,
+      "cols": 24,
+      "rows": 6,
+      "rowNames": [
+        "down",
+        "rightdown",
+        "rightup",
+        "downWalk",
+        "rightdownWalk",
+        "rightupWalk"
+      ],
+      "scaleFactor": 1.0,
+      "fps": 24
+    },
+    {
+      "id": "aurora_prism",
+      "name": "极光晶核",
+      "image": "aurora_prism.png",
+      "cellSize": 256,
+      "cols": 24,
+      "rows": 6,
+      "rowNames": [
+        "down",
+        "rightdown",
+        "rightup",
+        "downWalk",
+        "rightdownWalk",
+        "rightupWalk"
+      ],
+      "scaleFactor": 1.0,
+      "fps": 24
+    }
+  ]
+}

@@ -109,6 +109,7 @@ jobs:
           详见仓库 [README.md](https://github.com/tukjax/OrbPet#readme)。
           NOTES
           gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             release-assets/OrbPet-macos.zip \
             release-assets/OrbPet-windows-amd64.zip \
             release-assets/SHA256SUMS.txt \

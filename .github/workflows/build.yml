@@ -1,4 +1,4 @@
-name: Build Release Artifacts
+name: Build & Release
 
 on:
   push:
@@ -7,17 +7,20 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-macos:
     name: Build macOS (Swift/AppKit)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Build OrbPet.app and package zip
         run: ./build.sh --zip
 
-      - name: Run macOS headless selftest
+      - name: Run macOS selftest
         run: ./OrbPet.app/Contents/MacOS/OrbPet --selftest
 
       - name: Upload macOS artifact
@@ -58,3 +61,56 @@ jobs:
         with:
           name: OrbPet-windows-amd64
           path: dist/OrbPet-windows-amd64.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [ build-macos, build-windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OrbPet-macos
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OrbPet-windows-amd64
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum OrbPet-macos.zip OrbPet-windows-amd64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## OrbPet 发行版（macOS & Windows）
+
+          轻量、原生、零运行时依赖的跨平台桌面悬浮宠物框架，内置两款 100% 原创高清皮肤（**星核球** / **极光晶核**），双端共用开放皮肤包规范。
+
+          ### 下载与运行
+          - **macOS**：下载 `OrbPet-macos.zip`，解压后将 `OrbPet.app` 拖入「应用程序」或右键「打开」运行。
+            > 首次打开若提示未公证开发者，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine OrbPet.app`。
+          - **Windows 10/11 (x64)**：下载 `OrbPet-windows-amd64.zip`，完整解压后确保 `OrbPet.exe` 与 `assets/` 在同一目录，双击 `OrbPet.exe` 即可运行（绿色免安装）。
+
+          ### 使用自定义皮肤包（3 步上手）
+          1. 右键桌宠（或菜单栏 / 系统托盘图标）→ **「外观与皮肤 → 打开皮肤文件夹…」**
+          2. 将解压好的皮肤文件夹（含 `skin.json` 或 `pack.json`）放入该目录（注意不要多套一层外层目录）
+          3. 点击 **「外观与皮肤 → 重新加载皮肤」** 即可切换，自定义台词、提醒文案与音效自动生效
+
+          详见仓库 [README.md](https://github.com/tukjax/OrbPet#readme)。
+          NOTES
+          gh release create "$TAG" \
+            release-assets/OrbPet-macos.zip \
+            release-assets/OrbPet-windows-amd64.zip \
+            release-assets/SHA256SUMS.txt \
+            --title "OrbPet $TAG" \
+            --notes-file release-notes.md

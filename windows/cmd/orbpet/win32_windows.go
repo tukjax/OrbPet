@@ -5,7 +5,9 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -20,6 +22,7 @@ var (
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
 	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
+	procUnregisterClassW              = user32.NewProc("UnregisterClassW")
 	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
 	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
 	procDestroyWindow                 = user32.NewProc("DestroyWindow")
@@ -59,20 +62,22 @@ var (
 	procSetWindowRgn                  = user32.NewProc("SetWindowRgn")
 	procSendMessageW                  = user32.NewProc("SendMessageW")
 	procSetWindowTextW                = user32.NewProc("SetWindowTextW")
+	procGetGuiResources               = user32.NewProc("GetGuiResources")
+	procMessageBoxW                   = user32.NewProc("MessageBoxW")
 
-	procCreateCompatibleDC   = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC             = gdi32.NewProc("DeleteDC")
-	procCreateDIBSection     = gdi32.NewProc("CreateDIBSection")
-	procCreateBitmap         = gdi32.NewProc("CreateBitmap")
-	procSelectObject         = gdi32.NewProc("SelectObject")
-	procDeleteObject         = gdi32.NewProc("DeleteObject")
-	procCreateSolidBrush     = gdi32.NewProc("CreateSolidBrush")
-	procCreatePen            = gdi32.NewProc("CreatePen")
-	procRoundRect            = gdi32.NewProc("RoundRect")
-	procCreateRoundRectRgn   = gdi32.NewProc("CreateRoundRectRgn")
-	procSetBkMode            = gdi32.NewProc("SetBkMode")
-	procSetTextColor         = gdi32.NewProc("SetTextColor")
-	procCreateFontW          = gdi32.NewProc("CreateFontW")
+	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC           = gdi32.NewProc("DeleteDC")
+	procCreateDIBSection   = gdi32.NewProc("CreateDIBSection")
+	procCreateBitmap       = gdi32.NewProc("CreateBitmap")
+	procSelectObject       = gdi32.NewProc("SelectObject")
+	procDeleteObject       = gdi32.NewProc("DeleteObject")
+	procCreateSolidBrush   = gdi32.NewProc("CreateSolidBrush")
+	procCreatePen          = gdi32.NewProc("CreatePen")
+	procRoundRect          = gdi32.NewProc("RoundRect")
+	procCreateRoundRectRgn = gdi32.NewProc("CreateRoundRectRgn")
+	procSetBkMode          = gdi32.NewProc("SetBkMode")
+	procSetTextColor       = gdi32.NewProc("SetTextColor")
+	procCreateFontW        = gdi32.NewProc("CreateFontW")
 
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
@@ -80,8 +85,12 @@ var (
 	procPlaySoundW     = winmm.NewProc("PlaySoundW")
 	procMciSendStringW = winmm.NewProc("mciSendStringW")
 
-	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
-	procGetTickCount     = kernel32.NewProc("GetTickCount")
+	procGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
+	procGetTickCount      = kernel32.NewProc("GetTickCount")
+	procRtlMoveMemory     = kernel32.NewProc("RtlMoveMemory")
+	procCreateMutexW      = kernel32.NewProc("CreateMutexW")
+	procCloseHandle       = kernel32.NewProc("CloseHandle")
+	procGetCurrentProcess = kernel32.NewProc("GetCurrentProcess")
 )
 
 // Win32 constants
@@ -99,13 +108,14 @@ const (
 	csHRedraw = 0x0002
 	csVRedraw = 0x0001
 
-	swHide       = 0
-	swShowNoAct  = 4
-	swShowNA     = 8
+	swHide      = 0
+	swShowNoAct = 4
+	swShowNA    = 8
 
 	hwndTopmost = ^uintptr(0) // (HWND)-1
 	swpNoSize   = 0x0001
 	swpNoMove   = 0x0002
+	swpNoZOrder = 0x0004
 	swpNoAct    = 0x0010
 	swpShowWin  = 0x0040
 
@@ -121,11 +131,11 @@ const (
 	wmSetFont     = 0x0030
 	wmApp         = 0x8000
 
-	ulwAlpha  = 0x00000002
-	acSrcOver = 0x00
+	ulwAlpha   = 0x00000002
+	acSrcOver  = 0x00
 	acSrcAlpha = 0x01
-	biRGB     = 0
-	dibRGB    = 0
+	biRGB      = 0
+	dibRGB     = 0
 
 	spiGetWorkArea = 0x0030
 	idcArrow       = 32512
@@ -152,14 +162,22 @@ const (
 	sndNoDefault = 0x0002
 	sndFilename  = 0x00020000
 
-	transparentBk = 1
-	psSolid       = 0
-	dtLeft        = 0x0000
-	dtWordBreak   = 0x0010
-	dtNoPrefix    = 0x0800
-	fwNormal      = 400
-	fwSemiBold    = 600
+	transparentBk  = 1
+	psSolid        = 0
+	dtLeft         = 0x0000
+	dtWordBreak    = 0x0010
+	dtNoPrefix     = 0x0800
+	fwNormal       = 400
+	fwSemiBold     = 600
 	defaultCharset = 1
+
+	mbOK        = 0x00000000
+	mbIconError = 0x00000010
+
+	grGDIObjects  = 0
+	grUserObjects = 1
+
+	errAlreadyExists = syscall.Errno(183)
 )
 
 type point struct {
@@ -269,6 +287,142 @@ type paintStruct struct {
 	RgbReserved [32]byte
 }
 
+// layeredSurface holds a persistent GDI memory DC + 32bpp top-down DIBSection
+// reused across frames to eliminate per-frame kernel GDI allocation/teardown.
+// bitsAddr is stored as uintptr (never unsafe.Pointer) so Go's GC never scans foreign GDI memory.
+type layeredSurface struct {
+	memDC    uintptr
+	hBmp     uintptr
+	oldObj   uintptr
+	bitsAddr uintptr
+	w        int32
+	h        int32
+}
+
+func (s *layeredSurface) ensure(w, h int32) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	if s.memDC != 0 && s.hBmp != 0 && s.bitsAddr != 0 && s.w == w && s.h == h {
+		return true
+	}
+	s.destroy()
+
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return false
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if memDC == 0 {
+		return false
+	}
+
+	var bi bitmapInfo
+	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
+	bi.BmiHeader.BiWidth = w
+	bi.BmiHeader.BiHeight = -h // top-down DIB
+	bi.BmiHeader.BiPlanes = 1
+	bi.BmiHeader.BiBitCount = 32
+	bi.BmiHeader.BiCompression = biRGB
+
+	var bitsAddr uintptr
+	hBmp, _, _ := procCreateDIBSection.Call(
+		memDC,
+		uintptr(unsafe.Pointer(&bi)),
+		dibRGB,
+		uintptr(unsafe.Pointer(&bitsAddr)),
+		0,
+		0,
+	)
+	if hBmp == 0 || bitsAddr == 0 {
+		if hBmp != 0 {
+			procDeleteObject.Call(hBmp)
+		}
+		procDeleteDC.Call(memDC)
+		return false
+	}
+
+	oldObj, _, _ := procSelectObject.Call(memDC, hBmp)
+	if oldObj == 0 {
+		procDeleteObject.Call(hBmp)
+		procDeleteDC.Call(memDC)
+		return false
+	}
+
+	s.memDC = memDC
+	s.hBmp = hBmp
+	s.oldObj = oldObj
+	s.bitsAddr = bitsAddr
+	s.w = w
+	s.h = h
+	return true
+}
+
+func (s *layeredSurface) update(hwnd uintptr, x, y, w, h int32, bgra []byte) bool {
+	n := int(w) * int(h) * 4
+	if hwnd == 0 || w <= 0 || h <= 0 || n <= 0 || len(bgra) < n {
+		return false
+	}
+	if !s.ensure(w, h) {
+		return false
+	}
+
+	procRtlMoveMemory.Call(s.bitsAddr, uintptr(unsafe.Pointer(&bgra[0])), uintptr(n))
+	runtime.KeepAlive(bgra)
+
+	ptDst := point{X: x, Y: y}
+	sz := size{CX: w, CY: h}
+	ptSrc := point{X: 0, Y: 0}
+	bf := blendFunction{
+		BlendOp:             acSrcOver,
+		BlendFlags:          0,
+		SourceConstantAlpha: 255,
+		AlphaFormat:         acSrcAlpha,
+	}
+
+	r, _, _ := procUpdateLayeredWindow.Call(
+		hwnd,
+		0, // NULL screen DC uses default palette without per-frame GetDC/ReleaseDC
+		uintptr(unsafe.Pointer(&ptDst)),
+		uintptr(unsafe.Pointer(&sz)),
+		s.memDC,
+		uintptr(unsafe.Pointer(&ptSrc)),
+		0,
+		uintptr(unsafe.Pointer(&bf)),
+		ulwAlpha,
+	)
+	return r != 0
+}
+
+func (s *layeredSurface) destroy() {
+	if s.memDC != 0 {
+		if s.oldObj != 0 {
+			procSelectObject.Call(s.memDC, s.oldObj)
+			s.oldObj = 0
+		}
+		if s.hBmp != 0 {
+			procDeleteObject.Call(s.hBmp)
+			s.hBmp = 0
+		}
+		procDeleteDC.Call(s.memDC)
+		s.memDC = 0
+	} else if s.hBmp != 0 {
+		procDeleteObject.Call(s.hBmp)
+		s.hBmp = 0
+	}
+	s.bitsAddr = 0
+	s.w = 0
+	s.h = 0
+}
+
+var (
+	playSoundMu  sync.Mutex
+	playSoundBuf []uint16
+	mciMu        sync.Mutex
+)
+
 func utf16Ptr(s string) *uint16 {
 	p, _ := syscall.UTF16PtrFromString(s)
 	return p
@@ -291,6 +445,48 @@ func enableDPIAwareness() {
 func getModuleHandle() uintptr {
 	h, _, _ := procGetModuleHandleW.Call(0)
 	return h
+}
+
+func acquireSingleInstanceMutex(name string) (handle uintptr, alreadyExists bool, err error) {
+	namePtr := utf16Ptr(name)
+	h, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	runtime.KeepAlive(namePtr)
+	if h == 0 {
+		return 0, false, callErr
+	}
+	if callErr == errAlreadyExists {
+		procCloseHandle.Call(h)
+		return 0, true, nil
+	}
+	return h, false, nil
+}
+
+func closeHandle(h uintptr) {
+	if h != 0 {
+		procCloseHandle.Call(h)
+	}
+}
+
+func getGuiResources(flags uint32) uint32 {
+	if procGetGuiResources.Find() != nil {
+		return 0
+	}
+	hProc, _, _ := procGetCurrentProcess.Call()
+	r, _, _ := procGetGuiResources.Call(hProc, uintptr(flags))
+	return uint32(r)
+}
+
+func showErrorBox(title, text string) {
+	tPtr := utf16Ptr(title)
+	mPtr := utf16Ptr(text)
+	procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mPtr)),
+		uintptr(unsafe.Pointer(tPtr)),
+		mbOK|mbIconError,
+	)
+	runtime.KeepAlive(tPtr)
+	runtime.KeepAlive(mPtr)
 }
 
 func getWorkArea() rect {
@@ -320,75 +516,9 @@ func getIdleSeconds() float64 {
 	return float64(elapsed) / 1000.0
 }
 
-func updateLayeredBGRA(hwnd uintptr, x, y, w, h int32, bgra []byte) {
-	if hwnd == 0 || w <= 0 || h <= 0 || len(bgra) < int(w*h*4) {
-		return
-	}
-	screenDC, _, _ := procGetDC.Call(0)
-	if screenDC == 0 {
-		return
-	}
-	defer procReleaseDC.Call(0, screenDC)
-
-	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
-	if memDC == 0 {
-		return
-	}
-	defer procDeleteDC.Call(memDC)
-
-	var bi bitmapInfo
-	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))
-	bi.BmiHeader.BiWidth = w
-	bi.BmiHeader.BiHeight = -h // top-down DIB
-	bi.BmiHeader.BiPlanes = 1
-	bi.BmiHeader.BiBitCount = 32
-	bi.BmiHeader.BiCompression = biRGB
-
-	var bits unsafe.Pointer
-	hBmp, _, _ := procCreateDIBSection.Call(
-		memDC,
-		uintptr(unsafe.Pointer(&bi)),
-		dibRGB,
-		uintptr(unsafe.Pointer(&bits)),
-		0,
-		0,
-	)
-	if hBmp == 0 || bits == nil {
-		return
-	}
-	defer procDeleteObject.Call(hBmp)
-
-	dst := unsafe.Slice((*byte)(bits), int(w*h*4))
-	copy(dst, bgra[:int(w*h*4)])
-
-	oldObj, _, _ := procSelectObject.Call(memDC, hBmp)
-	defer procSelectObject.Call(memDC, oldObj)
-
-	ptDst := point{X: x, Y: y}
-	sz := size{CX: w, CY: h}
-	ptSrc := point{X: 0, Y: 0}
-	bf := blendFunction{
-		BlendOp:             acSrcOver,
-		BlendFlags:          0,
-		SourceConstantAlpha: 255,
-		AlphaFormat:         acSrcAlpha,
-	}
-
-	procUpdateLayeredWindow.Call(
-		hwnd,
-		screenDC,
-		uintptr(unsafe.Pointer(&ptDst)),
-		uintptr(unsafe.Pointer(&sz)),
-		memDC,
-		uintptr(unsafe.Pointer(&ptSrc)),
-		0,
-		uintptr(unsafe.Pointer(&bf)),
-		ulwAlpha,
-	)
-}
-
 func createIconFromBGRA(bgra []byte, w, h int32) uintptr {
-	if w <= 0 || h <= 0 || len(bgra) < int(w*h*4) {
+	n := int(w) * int(h) * 4
+	if w <= 0 || h <= 0 || n <= 0 || len(bgra) < n {
 		return 0
 	}
 	screenDC, _, _ := procGetDC.Call(0)
@@ -405,23 +535,37 @@ func createIconFromBGRA(bgra []byte, w, h int32) uintptr {
 	bi.BmiHeader.BiBitCount = 32
 	bi.BmiHeader.BiCompression = biRGB
 
-	var bits unsafe.Pointer
+	var bitsAddr uintptr
 	hColor, _, _ := procCreateDIBSection.Call(
 		screenDC,
 		uintptr(unsafe.Pointer(&bi)),
 		dibRGB,
-		uintptr(unsafe.Pointer(&bits)),
+		uintptr(unsafe.Pointer(&bitsAddr)),
 		0,
 		0,
 	)
-	if hColor == 0 || bits == nil {
+	if hColor == 0 || bitsAddr == 0 {
+		if hColor != 0 {
+			procDeleteObject.Call(hColor)
+		}
 		return 0
 	}
 	defer procDeleteObject.Call(hColor)
 
-	copy(unsafe.Slice((*byte)(bits), int(w*h*4)), bgra[:int(w*h*4)])
+	procRtlMoveMemory.Call(bitsAddr, uintptr(unsafe.Pointer(&bgra[0])), uintptr(n))
+	runtime.KeepAlive(bgra)
 
-	hMask, _, _ := procCreateBitmap.Call(uintptr(w), uintptr(h), 1, 1, 0)
+	// Real zero-initialized 1bpp word-aligned mask bitmap (never pass NULL to CreateBitmap).
+	maskStride := ((int(w) + 15) / 16) * 2
+	maskBits := make([]byte, maskStride*int(h))
+	hMask, _, _ := procCreateBitmap.Call(
+		uintptr(w),
+		uintptr(h),
+		1,
+		1,
+		uintptr(unsafe.Pointer(&maskBits[0])),
+	)
+	runtime.KeepAlive(maskBits)
 	if hMask == 0 {
 		return 0
 	}
@@ -433,6 +577,7 @@ func createIconFromBGRA(bgra []byte, w, h int32) uintptr {
 		HbmColor: hColor,
 	}
 	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
+	runtime.KeepAlive(&ii)
 	return hIcon
 }
 
@@ -440,14 +585,18 @@ func openFolderInExplorer(dir string) {
 	if dir == "" {
 		return
 	}
+	verb := utf16Ptr("open")
+	target := utf16Ptr(dir)
 	procShellExecuteW.Call(
 		0,
-		uintptr(unsafe.Pointer(utf16Ptr("open"))),
-		uintptr(unsafe.Pointer(utf16Ptr(dir))),
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(target)),
 		0,
 		0,
 		1, // SW_SHOWNORMAL
 	)
+	runtime.KeepAlive(verb)
+	runtime.KeepAlive(target)
 }
 
 func playSoundFile(path string) {
@@ -456,15 +605,24 @@ func playSoundFile(path string) {
 	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".wav" {
+		u16, err := syscall.UTF16FromString(path)
+		if err != nil || len(u16) == 0 {
+			return
+		}
+		playSoundMu.Lock()
+		playSoundBuf = u16
 		procPlaySoundW.Call(
-			uintptr(unsafe.Pointer(utf16Ptr(path))),
+			uintptr(unsafe.Pointer(&playSoundBuf[0])),
 			0,
 			sndFilename|sndAsync|sndNoDefault,
 		)
+		playSoundMu.Unlock()
 		return
 	}
 	// Non-WAV (.mp3 / .m4a / .aiff): use MCI asynchronously
 	go func(p string) {
+		mciMu.Lock()
+		defer mciMu.Unlock()
 		alias := "orbpet_sfx"
 		mciSend("close " + alias)
 		cmd := fmt.Sprintf(`open "%s" alias %s`, p, alias)
@@ -475,16 +633,19 @@ func playSoundFile(path string) {
 }
 
 func mciSend(cmd string) uintptr {
+	ptr := utf16Ptr(cmd)
 	r, _, _ := procMciSendStringW.Call(
-		uintptr(unsafe.Pointer(utf16Ptr(cmd))),
+		uintptr(unsafe.Pointer(ptr)),
 		0,
 		0,
 		0,
 	)
+	runtime.KeepAlive(ptr)
 	return r
 }
 
 func createUIFont(height int32, weight int32) uintptr {
+	face := utf16Ptr("Microsoft YaHei UI")
 	f, _, _ := procCreateFontW.Call(
 		uintptr(uint32(height)),
 		0, 0, 0,
@@ -492,17 +653,12 @@ func createUIFont(height int32, weight int32) uintptr {
 		0, 0, 0,
 		defaultCharset,
 		0, 0, 0, 0,
-		uintptr(unsafe.Pointer(utf16Ptr("Microsoft YaHei UI"))),
+		uintptr(unsafe.Pointer(face)),
 	)
+	runtime.KeepAlive(face)
 	return f
 }
 
 func rgbColor(r, g, b byte) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
-}
-
-func makeLParamXY(lp uintptr) (int32, int32) {
-	x := int32(int16(lp & 0xFFFF))
-	y := int32(int16((lp >> 16) & 0xFFFF))
-	return x, y
 }

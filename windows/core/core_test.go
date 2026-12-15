@@ -320,7 +320,7 @@ func TestColorChipsAndBGRARendering(t *testing.T) {
 			t.Fatalf("expected non-empty rendered sprite for chip %s, got only %d opaque pixels", chip, nonZero)
 		}
 		if chip == ChipOriginal {
-			origBuf = buf
+			origBuf = append([]byte(nil), buf...)
 		} else {
 			diff := 0
 			for i := 0; i < len(buf); i += 4 {
@@ -334,8 +334,15 @@ func TestColorChipsAndBGRARendering(t *testing.T) {
 		}
 	}
 
+	// Verify reusable buffer retains capacity and backing array across frames of the same size
+	frameA := sr.RenderFrameBGRA(sheet, spec, 0, 0, false, ChipOriginal, 200, 200, 160, 160, 0, 0.4, nil, nil)
+	frameB := sr.RenderFrameBGRA(sheet, spec, 0, 1, false, ChipOriginal, 200, 200, 160, 160, 0, 0.4, nil, nil)
+	if &frameA[0] != &frameB[0] {
+		t.Fatalf("expected SpriteRenderer to reuse its BGRA buffer backing array across frames")
+	}
+
 	// Verify mirrored single-row rendering differs horizontally when asymmetric
-	mirrored := sr.RenderFrameBGRA(sheet, spec, 1, 0, true, ChipOriginal, 200, 200, 160, 160, 0, 0.4, nil, nil)
+	mirrored := append([]byte(nil), sr.RenderFrameBGRA(sheet, spec, 1, 0, true, ChipOriginal, 200, 200, 160, 160, 0, 0.4, nil, nil)...)
 	unmirrored := sr.RenderFrameBGRA(sheet, spec, 1, 0, false, ChipOriginal, 200, 200, 160, 160, 0, 0.4, nil, nil)
 	diff := 0
 	for i := 0; i < len(mirrored); i++ {
@@ -381,7 +388,9 @@ func TestPhysicsContinuityAndBehaviors(t *testing.T) {
 		}
 	}
 
-	// Test drag & throw damping
+	// Test drag & throw damping from open space away from screen edges
+	eng.X = 500
+	eng.Y = 500
 	eng.OnDragStart(500, 500)
 	eng.OnDragMove(580, 470, 0.05)
 	eng.OnDragEnd(now)

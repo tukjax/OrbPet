@@ -143,6 +143,7 @@ type SpriteRenderer struct {
 	skinID string
 	chip   ColorChip
 	cache  map[cellKey]*image.NRGBA
+	buf    []byte
 }
 
 func NewSpriteRenderer() *SpriteRenderer {
@@ -235,6 +236,7 @@ func (sr *SpriteRenderer) ExtractCell(sheet *image.NRGBA, spec *SkinSpec, row, f
 
 // RenderFrameBGRA renders hover aura, energy rings, aspect-fit sprite (optionally mirrored), and particles
 // into a top-down premultiplied BGRA byte slice ready for Win32 UpdateLayeredWindow.
+// The returned slice is backed by SpriteRenderer's reusable internal buffer and is overwritten on the next call.
 func (sr *SpriteRenderer) RenderFrameBGRA(
 	sheet *image.NRGBA,
 	spec *SkinSpec,
@@ -253,7 +255,14 @@ func (sr *SpriteRenderer) RenderFrameBGRA(
 	if canvasH < 1 {
 		canvasH = 1
 	}
-	buf := make([]byte, canvasW*canvasH*4)
+	need := canvasW * canvasH * 4
+	if cap(sr.buf) < need {
+		sr.buf = make([]byte, need)
+	} else {
+		sr.buf = sr.buf[:need]
+		clear(sr.buf)
+	}
+	buf := sr.buf
 
 	cell := sr.ExtractCell(sheet, spec, row, frame, chip)
 	if cell == nil {

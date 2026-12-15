@@ -7,6 +7,8 @@ import (
 	"image"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"syscall"
 	"time"
@@ -20,21 +22,33 @@ const (
 	timerHeartbeatID = 2
 	trayIconID       = 1001
 	wmTrayCallback   = wmApp + 1
+	wmSmokeTimeout   = wmApp + 2
 
 	btnCompleteID = 2001
 	btnSnoozeID   = 2002
 	btnSkipID     = 2003
+
+	tickIntervalMS = 33 // ~30fps, matches 24fps sprite sheets while halving DWM load
+
+	singleInstanceMutexName = "Local\\OrbPet_SingleInstance_Mutex"
+	petClassName            = "OrbPetCanvasClass"
+	cardClassName           = "OrbPetCardClass"
 )
 
 type winApp struct {
-	hInst    uintptr
-	petHWND  uintptr
-	cardHWND uintptr
-	trayIcon uintptr
+	hInst             uintptr
+	petHWND           uintptr
+	cardHWND          uintptr
+	trayIcon          uintptr
+	surface           layeredSurface
+	classesRegistered bool
+	cleaned           bool
+	exiting           bool
 
 	btnComplete uintptr
 	btnSnooze   uintptr
 	btnSkip     uintptr
+	btnsVisible bool
 	fontTitle   uintptr
 	fontBody    uintptr
 
@@ -49,26 +63,97 @@ type winApp struct {
 	chip  core.ColorChip
 	scale float64
 
-	// Mouse click vs drag state
-	mouseDown     bool
-	dragMoved     bool
-	downScreenX   int32
-	downScreenY   int32
-	lastDragTime  time.Time
-	lastTickTime  time.Time
+	// Re-entrancy & modal menu guards
+	inTick   bool
+	menuOpen bool
 
-	// Floating card state
+	// Mouse click vs drag state
+	mouseDown    bool
+	dragMoved    bool
+	downScreenX  int32
+	downScreenY  int32
+	lastDragTime time.Time
+	lastTickTime time.Time
+
+	// Cached pet render state to skip redundant UpdateLayeredWindow calls
+	hasRendered      bool
+	lastRenderSkinID string
+	lastRenderChip   core.ColorChip
+	lastRenderX      int32
+	lastRenderY      int32
+	lastRenderW      int
+	lastRenderH      int
+	lastRenderRow    int
+	lastRenderFrame  int
+	lastRenderFacing bool
+	lastRenderHoverY float64
+	lastRenderAura   float64
+	lastRenderHadFX  bool
+	ulwCalls         int
+	ulwFailures      int
+
+	// Floating card desired state
 	cardVisible    bool
 	cardIsReminder bool
 	cardTitle      string
 	cardBody       string
 	cardW          int32
 	cardH          int32
+
+	// Floating card cached Win32 state to avoid 60Hz DWM / region / repaint storm
+	lastCardVisible     bool
+	lastCardX           int32
+	lastCardY           int32
+	lastCardW           int32
+	lastCardH           int32
+	lastCardTitle       string
+	lastCardBody        string
+	lastCardIsReminder  bool
+	lastRgnW            int32
+	lastRgnH            int32
+	cardRgnCalls        int
+	cardInvalidateCalls int
+
+	// Real Win32 --gui-smoketest telemetry
+	smokeTest              bool
+	smokeStart             time.Time
+	smokeTicks             int
+	smokeBubbleTriggered   bool
+	smokeReminderTriggered bool
+	smokeBaselineCaptured  bool
+	smokeBaselineGDI       uint32
+	smokeBaselineUser      uint32
+	smokeFinalGDI          uint32
+	smokeFinalUser         uint32
+	smokeFinished          bool
+	smokeTimedOut          bool
 }
 
 var app *winApp
 
+func logFilePath() string {
+	return filepath.Join(os.TempDir(), "orbpet.log")
+}
+
+func initLogFile() {
+	p := logFilePath()
+	if info, err := os.Stat(p); err == nil && info.Size() > 256*1024 {
+		_ = os.WriteFile(p, nil, 0o644)
+	}
+}
+
+func logLine(format string, args ...any) {
+	f, err := os.OpenFile(logFilePath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	ts := time.Now().Format("2006-01-02T15:04:05.000")
+	_, _ = fmt.Fprintf(f, "%s [orbpet] %s\n", ts, fmt.Sprintf(format, args...))
+}
+
 func main() {
+	smokeTest := false
 	for _, arg := range os.Args[1:] {
 		switch arg {
 		case "--version", "-v":
@@ -76,21 +161,51 @@ func main() {
 			return
 		case "--selftest":
 			os.Exit(runSelftest())
+		case "--gui-smoketest":
+			smokeTest = true
 		}
 	}
 
 	enableDPIAwareness()
-	if err := runGUI(); err != nil {
-		fmt.Fprintf(os.Stderr, "OrbPet error: %v\n", err)
+	if err := runGUI(smokeTest); err != nil {
+		logLine("fatal error (smokeTest=%v): %v", smokeTest, err)
+		if smokeTest {
+			fmt.Fprintf(os.Stderr, "[gui-smoketest] FAIL: %v\n", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "OrbPet error: %v\n", err)
+			showErrorBox(
+				"OrbPet 启动失败",
+				fmt.Sprintf("OrbPet 启动遇到错误：\n\n%v\n\n日志路径：%s", err, logFilePath()),
+			)
+		}
 		os.Exit(1)
 	}
 }
 
-func runGUI() error {
+func runGUI(smokeTest bool) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	initLogFile()
+	logLine("starting OrbPet v%s (smokeTest=%v)", core.Version, smokeTest)
+
+	if !smokeTest {
+		mutexH, alreadyExists, err := acquireSingleInstanceMutex(singleInstanceMutexName)
+		if err != nil {
+			logLine("warning: CreateMutexW failed: %v", err)
+		} else if alreadyExists {
+			logLine("another instance is already running; exiting cleanly")
+			return nil
+		} else if mutexH != 0 {
+			defer closeHandle(mutexH)
+		}
+	}
+
 	now := time.Now()
 	assetsDir := core.ResolveAssetsDir()
 	skinsDir := core.DefaultExternalSkinsDir()
 	_ = os.MkdirAll(skinsDir, 0o755)
+	logLine("assetsDir=%s skinsDir=%s", assetsDir, skinsDir)
 
 	reg, err := core.LoadRegistry(assetsDir, skinsDir)
 	if err != nil {
@@ -98,7 +213,13 @@ func runGUI() error {
 	}
 
 	cfgPath := core.ConfigFilePath()
-	settings := core.LoadSettings(cfgPath, now)
+	var settings core.UserSettings
+	if smokeTest {
+		settings = core.DefaultUserSettings(now)
+		settings.Muted = true
+	} else {
+		settings = core.LoadSettings(cfgPath, now)
+	}
 
 	activeSpec := reg.ByID[settings.SkinID]
 	if activeSpec == nil {
@@ -136,6 +257,8 @@ func runGUI() error {
 		chip:         core.ParseColorChip(settings.ColorChip),
 		scale:        settings.Scale,
 		lastTickTime: now,
+		smokeTest:    smokeTest,
+		smokeStart:   now,
 	}
 
 	canvasW, canvasH := a.computeCanvasDims(activeSpec)
@@ -145,6 +268,7 @@ func runGUI() error {
 	eng.BondScore = settings.BondScore
 	a.engine = eng
 	app = a
+	defer a.cleanup()
 
 	if err := a.registerClasses(); err != nil {
 		return err
@@ -153,11 +277,37 @@ func runGUI() error {
 		return err
 	}
 	a.installTrayIcon()
-	a.renderPetFrame()
-	a.playSFX("greet")
 
-	procSetTimer.Call(a.petHWND, timerTickID, 16, 0)
-	procSetTimer.Call(a.petHWND, timerHeartbeatID, 1000, 0)
+	// Populate the layered surface BEFORE showing petHWND so it never flashes blank/uninitialized.
+	a.renderPetFrame(true)
+	procShowWindow.Call(a.petHWND, swShowNA)
+	logLine("windows ready (petHWND=0x%x cardHWND=0x%x canvas=%dx%d ulwCalls=%d ulwFailures=%d)",
+		a.petHWND, a.cardHWND, canvasW, canvasH, a.ulwCalls, a.ulwFailures)
+
+	if !smokeTest {
+		a.playSFX("greet")
+	}
+
+	if r, _, callErr := procSetTimer.Call(a.petHWND, timerTickID, tickIntervalMS, 0); r == 0 {
+		return fmt.Errorf("SetTimer tick failed: %v", callErr)
+	}
+	if r, _, callErr := procSetTimer.Call(a.petHWND, timerHeartbeatID, 1000, 0); r == 0 {
+		return fmt.Errorf("SetTimer heartbeat failed: %v", callErr)
+	}
+
+	var watchdogDone chan struct{}
+	if smokeTest {
+		watchdogDone = make(chan struct{})
+		petHWND := a.petHWND
+		go func() {
+			select {
+			case <-watchdogDone:
+				return
+			case <-time.After(15 * time.Second):
+				procPostMessageW.Call(petHWND, wmSmokeTimeout, 0, 0)
+			}
+		}()
+	}
 
 	var m msg
 	for {
@@ -169,71 +319,133 @@ func runGUI() error {
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 
+	if watchdogDone != nil {
+		close(watchdogDone)
+	}
+
 	a.cleanup()
+
+	if smokeTest {
+		if a.smokeTimedOut {
+			return fmt.Errorf("timed out waiting for WM_TIMER loop (ticks=%d)", a.smokeTicks)
+		}
+		if !a.smokeBaselineCaptured || !a.smokeFinished {
+			return fmt.Errorf("smoketest exited early (ticks=%d baseline=%v finished=%v)",
+				a.smokeTicks, a.smokeBaselineCaptured, a.smokeFinished)
+		}
+		if !a.smokeBubbleTriggered || !a.smokeReminderTriggered {
+			return fmt.Errorf("smoketest did not exercise bubble/reminder cards (bubble=%v reminder=%v)",
+				a.smokeBubbleTriggered, a.smokeReminderTriggered)
+		}
+		if a.ulwCalls <= 0 || a.ulwFailures != 0 {
+			return fmt.Errorf("UpdateLayeredWindow check failed (calls=%d failures=%d)",
+				a.ulwCalls, a.ulwFailures)
+		}
+		gdiDelta := int(a.smokeFinalGDI) - int(a.smokeBaselineGDI)
+		if gdiDelta > 2 {
+			return fmt.Errorf("GDI object leak detected: baseline=%d final=%d delta=%d (max 2)",
+				a.smokeBaselineGDI, a.smokeFinalGDI, gdiDelta)
+		}
+		summary := fmt.Sprintf(
+			"[gui-smoketest] PASS v%s ticks=%d ulwCalls=%d ulwFailures=%d rgnCalls=%d cardInvalidates=%d gdiStart=%d gdiEnd=%d gdiDelta=%d userStart=%d userEnd=%d",
+			core.Version,
+			a.smokeTicks,
+			a.ulwCalls,
+			a.ulwFailures,
+			a.cardRgnCalls,
+			a.cardInvalidateCalls,
+			a.smokeBaselineGDI,
+			a.smokeFinalGDI,
+			gdiDelta,
+			a.smokeBaselineUser,
+			a.smokeFinalUser,
+		)
+		logLine("%s", summary)
+		fmt.Println(summary)
+	} else {
+		logLine("shutdown complete (ulwCalls=%d ulwFailures=%d)", a.ulwCalls, a.ulwFailures)
+	}
+
 	return nil
 }
 
 func (a *winApp) registerClasses() error {
 	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
 
+	pClsName := utf16Ptr(petClassName)
 	petCls := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		Style:         csHRedraw | csVRedraw,
 		LpfnWndProc:   syscall.NewCallback(petWndProc),
 		HInstance:     a.hInst,
 		HCursor:       cursor,
-		LpszClassName: utf16Ptr("OrbPetCanvasClass"),
+		LpszClassName: pClsName,
 	}
-	if r, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&petCls))); r == 0 {
-		return fmt.Errorf("RegisterClassExW pet class failed")
+	if r, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&petCls))); r == 0 {
+		runtime.KeepAlive(pClsName)
+		return fmt.Errorf("RegisterClassExW pet class failed: %v", callErr)
 	}
+	runtime.KeepAlive(pClsName)
 
+	cClsName := utf16Ptr(cardClassName)
 	cardCls := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		Style:         csHRedraw | csVRedraw,
 		LpfnWndProc:   syscall.NewCallback(cardWndProc),
 		HInstance:     a.hInst,
 		HCursor:       cursor,
-		LpszClassName: utf16Ptr("OrbPetCardClass"),
+		LpszClassName: cClsName,
 	}
-	if r, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&cardCls))); r == 0 {
-		return fmt.Errorf("RegisterClassExW card class failed")
+	if r, _, callErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&cardCls))); r == 0 {
+		runtime.KeepAlive(cClsName)
+		return fmt.Errorf("RegisterClassExW card class failed: %v", callErr)
 	}
+	runtime.KeepAlive(cClsName)
+
+	a.classesRegistered = true
 	return nil
 }
 
 func (a *winApp) createWindows() error {
-	a.petHWND, _, _ = procCreateWindowExW.Call(
-		wsExLayered|wsExTopmost|wsExToolWindow,
-		uintptr(unsafe.Pointer(utf16Ptr("OrbPetCanvasClass"))),
-		uintptr(unsafe.Pointer(utf16Ptr("OrbPet"))),
-		wsPopup|wsVisible,
+	pCls := utf16Ptr(petClassName)
+	pTitle := utf16Ptr("OrbPet")
+	var callErr error
+	a.petHWND, _, callErr = procCreateWindowExW.Call(
+		wsExLayered|wsExTopmost|wsExToolWindow|wsExNoActivate,
+		uintptr(unsafe.Pointer(pCls)),
+		uintptr(unsafe.Pointer(pTitle)),
+		wsPopup, // Created hidden; shown via swShowNA only after first UpdateLayeredWindow
 		uintptr(int32(a.engine.X)),
 		uintptr(int32(a.engine.Y)),
 		uintptr(int32(a.engine.CanvasW)),
 		uintptr(int32(a.engine.CanvasH)),
 		0, 0, a.hInst, 0,
 	)
+	runtime.KeepAlive(pCls)
+	runtime.KeepAlive(pTitle)
 	if a.petHWND == 0 {
-		return fmt.Errorf("CreateWindowExW pet window failed")
+		return fmt.Errorf("CreateWindowExW pet window failed: %v", callErr)
 	}
-	procShowWindow.Call(a.petHWND, swShowNA)
 
 	a.fontTitle = createUIFont(-15, fwSemiBold)
 	a.fontBody = createUIFont(-13, fwNormal)
 
 	a.cardW = 296
 	a.cardH = 128
-	a.cardHWND, _, _ = procCreateWindowExW.Call(
+	cCls := utf16Ptr(cardClassName)
+	cTitle := utf16Ptr("OrbPetCard")
+	a.cardHWND, _, callErr = procCreateWindowExW.Call(
 		wsExTopmost|wsExToolWindow|wsExNoActivate,
-		uintptr(unsafe.Pointer(utf16Ptr("OrbPetCardClass"))),
-		uintptr(unsafe.Pointer(utf16Ptr("OrbPetCard"))),
+		uintptr(unsafe.Pointer(cCls)),
+		uintptr(unsafe.Pointer(cTitle)),
 		wsPopup,
 		0, 0, uintptr(a.cardW), uintptr(a.cardH),
 		0, 0, a.hInst, 0,
 	)
+	runtime.KeepAlive(cCls)
+	runtime.KeepAlive(cTitle)
 	if a.cardHWND == 0 {
-		return fmt.Errorf("CreateWindowExW card window failed")
+		return fmt.Errorf("CreateWindowExW card window failed: %v", callErr)
 	}
 
 	a.btnComplete = a.createCardButton("已完成", btnCompleteID, 14, 88, 76, 28)
@@ -243,10 +455,12 @@ func (a *winApp) createWindows() error {
 }
 
 func (a *winApp) createCardButton(label string, id uintptr, x, y, w, h int32) uintptr {
+	cls := utf16Ptr("BUTTON")
+	lbl := utf16Ptr(label)
 	btn, _, _ := procCreateWindowExW.Call(
 		0,
-		uintptr(unsafe.Pointer(utf16Ptr("BUTTON"))),
-		uintptr(unsafe.Pointer(utf16Ptr(label))),
+		uintptr(unsafe.Pointer(cls)),
+		uintptr(unsafe.Pointer(lbl)),
 		wsChild|bsPushBtn,
 		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
 		a.cardHWND,
@@ -254,6 +468,8 @@ func (a *winApp) createCardButton(label string, id uintptr, x, y, w, h int32) ui
 		a.hInst,
 		0,
 	)
+	runtime.KeepAlive(cls)
+	runtime.KeepAlive(lbl)
 	if btn != 0 && a.fontBody != 0 {
 		procSendMessageW.Call(btn, wmSetFont, a.fontBody, 1)
 	}
@@ -278,11 +494,13 @@ func (a *winApp) installTrayIcon() {
 }
 
 func (a *winApp) removeTrayIcon() {
-	var nid notifyIconDataW
-	nid.CbSize = uint32(unsafe.Sizeof(nid))
-	nid.HWnd = a.petHWND
-	nid.UID = trayIconID
-	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	if a.petHWND != 0 {
+		var nid notifyIconDataW
+		nid.CbSize = uint32(unsafe.Sizeof(nid))
+		nid.HWnd = a.petHWND
+		nid.UID = trayIconID
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	}
 	if a.trayIcon != 0 {
 		procDestroyIcon.Call(a.trayIcon)
 		a.trayIcon = 0
@@ -290,15 +508,51 @@ func (a *winApp) removeTrayIcon() {
 }
 
 func (a *winApp) cleanup() {
-	procKillTimer.Call(a.petHWND, timerTickID)
-	procKillTimer.Call(a.petHWND, timerHeartbeatID)
-	a.saveCurrentSettings()
+	if a.cleaned {
+		return
+	}
+	a.cleaned = true
+	a.exiting = true
+
+	if a.petHWND != 0 {
+		procKillTimer.Call(a.petHWND, timerTickID)
+		procKillTimer.Call(a.petHWND, timerHeartbeatID)
+	}
+	if !a.smokeTest && a.scheduler != nil && a.engine != nil {
+		a.saveCurrentSettings()
+	}
 	a.removeTrayIcon()
+
+	if a.cardHWND != 0 {
+		procDestroyWindow.Call(a.cardHWND)
+		a.cardHWND = 0
+	}
+	if a.petHWND != 0 {
+		procDestroyWindow.Call(a.petHWND)
+		a.petHWND = 0
+	}
+
+	a.surface.destroy()
+
 	if a.fontTitle != 0 {
 		procDeleteObject.Call(a.fontTitle)
+		a.fontTitle = 0
 	}
 	if a.fontBody != 0 {
 		procDeleteObject.Call(a.fontBody)
+		a.fontBody = 0
+	}
+	if a.classesRegistered {
+		pCls := utf16Ptr(petClassName)
+		cCls := utf16Ptr(cardClassName)
+		procUnregisterClassW.Call(uintptr(unsafe.Pointer(pCls)), a.hInst)
+		procUnregisterClassW.Call(uintptr(unsafe.Pointer(cCls)), a.hInst)
+		runtime.KeepAlive(pCls)
+		runtime.KeepAlive(cCls)
+		a.classesRegistered = false
+	}
+	if app == a {
+		app = nil
 	}
 }
 
@@ -318,13 +572,33 @@ func (a *winApp) computeCanvasDims(spec *core.SkinSpec) (int, int) {
 	return canvas, canvas
 }
 
-func (a *winApp) renderPetFrame() {
+func (a *winApp) renderPetFrame(force bool) {
 	spec := a.engine.ActiveSkin
-	if spec == nil || a.sheet == nil {
+	if spec == nil || a.sheet == nil || a.petHWND == 0 {
 		return
 	}
 	cw := a.engine.CanvasW
 	ch := a.engine.CanvasH
+	x := int32(math.Round(a.engine.X))
+	y := int32(math.Round(a.engine.Y))
+	hasFX := len(a.engine.Sparks) > 0 || len(a.engine.Rings) > 0
+
+	if !force && a.hasRendered &&
+		spec.ID == a.lastRenderSkinID &&
+		a.chip == a.lastRenderChip &&
+		x == a.lastRenderX &&
+		y == a.lastRenderY &&
+		cw == a.lastRenderW &&
+		ch == a.lastRenderH &&
+		a.engine.Row == a.lastRenderRow &&
+		a.engine.Frame == a.lastRenderFrame &&
+		a.engine.FacingLeft == a.lastRenderFacing &&
+		math.Abs(a.engine.HoverOffsetY-a.lastRenderHoverY) < 0.35 &&
+		math.Abs(a.engine.AuraAlpha-a.lastRenderAura) < 0.02 &&
+		!hasFX && !a.lastRenderHadFX {
+		return
+	}
+
 	sw := cw - 56
 	sh := ch - 56
 	if sw < 48 {
@@ -348,11 +622,29 @@ func (a *winApp) renderPetFrame() {
 		a.engine.Sparks,
 		a.engine.Rings,
 	)
-	updateLayeredBGRA(a.petHWND, int32(math.Round(a.engine.X)), int32(math.Round(a.engine.Y)), int32(cw), int32(ch), bgra)
+
+	a.ulwCalls++
+	if a.surface.update(a.petHWND, x, y, int32(cw), int32(ch), bgra) {
+		a.hasRendered = true
+		a.lastRenderSkinID = spec.ID
+		a.lastRenderChip = a.chip
+		a.lastRenderX = x
+		a.lastRenderY = y
+		a.lastRenderW = cw
+		a.lastRenderH = ch
+		a.lastRenderRow = a.engine.Row
+		a.lastRenderFrame = a.engine.Frame
+		a.lastRenderFacing = a.engine.FacingLeft
+		a.lastRenderHoverY = a.engine.HoverOffsetY
+		a.lastRenderAura = a.engine.AuraAlpha
+		a.lastRenderHadFX = hasFX
+	} else {
+		a.ulwFailures++
+	}
 }
 
 func (a *winApp) playSFX(key string) {
-	if a.scheduler.Settings.Muted {
+	if a.smokeTest || a.scheduler.Settings.Muted {
 		return
 	}
 	if path, ok := a.sounds[key]; ok && path != "" {
@@ -361,6 +653,9 @@ func (a *winApp) playSFX(key string) {
 }
 
 func (a *winApp) saveCurrentSettings() {
+	if a.smokeTest {
+		return
+	}
 	s := a.scheduler.Settings
 	if a.engine.ActiveSkin != nil {
 		s.SkinID = a.engine.ActiveSkin.ID
@@ -392,7 +687,7 @@ func (a *winApp) applySkin(spec *core.SkinSpec, playSwitchSound bool) {
 	cw, ch := a.computeCanvasDims(spec)
 	a.engine.SetCanvasSize(cw, ch)
 	a.engine.SpawnRing(false)
-	a.renderPetFrame()
+	a.renderPetFrame(true)
 	if playSwitchSound {
 		a.playSFX("switch")
 	}
@@ -420,6 +715,20 @@ func (a *winApp) reloadSkins() {
 	}
 }
 
+func (a *winApp) setCardButtonsVisible(visible bool) {
+	if visible == a.btnsVisible {
+		return
+	}
+	cmd := uintptr(swHide)
+	if visible {
+		cmd = swShowNoAct
+	}
+	procShowWindow.Call(a.btnComplete, cmd)
+	procShowWindow.Call(a.btnSnooze, cmd)
+	procShowWindow.Call(a.btnSkip, cmd)
+	a.btnsVisible = visible
+}
+
 func (a *winApp) showReminderCard(kind core.ReminderKind) {
 	var dlg *core.SkinDialogue
 	if a.engine.ActiveSkin != nil {
@@ -432,9 +741,7 @@ func (a *winApp) showReminderCard(kind core.ReminderKind) {
 	a.cardH = 128
 	a.cardVisible = true
 
-	procShowWindow.Call(a.btnComplete, swShowNoAct)
-	procShowWindow.Call(a.btnSnooze, swShowNoAct)
-	procShowWindow.Call(a.btnSkip, swShowNoAct)
+	a.setCardButtonsVisible(true)
 	a.positionAndShowCard()
 	a.playSFX(kind.SoundKey())
 }
@@ -456,51 +763,127 @@ func (a *winApp) syncCardWindow() {
 		a.cardW = 264
 		a.cardH = 66
 		a.cardVisible = true
-		procShowWindow.Call(a.btnComplete, swHide)
-		procShowWindow.Call(a.btnSnooze, swHide)
-		procShowWindow.Call(a.btnSkip, swHide)
+		a.setCardButtonsVisible(false)
 		a.positionAndShowCard()
 		return
 	}
 
-	if a.cardVisible {
+	if a.cardVisible || a.lastCardVisible {
 		a.cardVisible = false
+		a.lastCardVisible = false
 		procShowWindow.Call(a.cardHWND, swHide)
 	}
 }
 
 func (a *winApp) positionAndShowCard() {
-	work := getWorkArea()
-	x := int32(math.Round(a.engine.X)) + int32(a.engine.CanvasW)/2 - a.cardW/2
-	y := int32(math.Round(a.engine.Y)) - a.cardH - 8
-	if y < work.Top+8 {
-		y = int32(math.Round(a.engine.Y)) + int32(a.engine.CanvasH) + 8
+	if a.cardHWND == 0 {
+		return
 	}
-	if x < work.Left+8 {
-		x = work.Left + 8
-	}
-	if x+a.cardW > work.Right-8 {
-		x = work.Right - a.cardW - 8
-	}
-	if y+a.cardH > work.Bottom-8 {
-		y = work.Bottom - a.cardH - 8
+	workLeft := int32(a.engine.Bounds.MinX)
+	workTop := int32(a.engine.Bounds.MinY)
+	workRight := int32(a.engine.Bounds.MaxX)
+	workBottom := int32(a.engine.Bounds.MaxY)
+	if workRight <= workLeft || workBottom <= workTop {
+		work := getWorkArea()
+		workLeft = work.Left
+		workTop = work.Top
+		workRight = work.Right
+		workBottom = work.Bottom
 	}
 
-	rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(a.cardW+1), uintptr(a.cardH+1), 16, 16)
-	if rgn != 0 {
-		procSetWindowRgn.Call(a.cardHWND, rgn, 1)
+	x := int32(math.Round(a.engine.X)) + int32(a.engine.CanvasW)/2 - a.cardW/2
+	y := int32(math.Round(a.engine.Y)) - a.cardH - 8
+	if y < workTop+8 {
+		y = int32(math.Round(a.engine.Y)) + int32(a.engine.CanvasH) + 8
 	}
-	procSetWindowPos.Call(
-		a.cardHWND,
-		hwndTopmost,
-		uintptr(x), uintptr(y),
-		uintptr(a.cardW), uintptr(a.cardH),
-		swpNoAct|swpShowWin,
-	)
-	procInvalidateRect.Call(a.cardHWND, 0, 1)
+	if x < workLeft+8 {
+		x = workLeft + 8
+	}
+	if x+a.cardW > workRight-8 {
+		x = workRight - a.cardW - 8
+	}
+	if y+a.cardH > workBottom-8 {
+		y = workBottom - a.cardH - 8
+	}
+
+	// Only recreate the rounded window region when card dimensions actually change.
+	if a.cardW != a.lastRgnW || a.cardH != a.lastRgnH {
+		rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(a.cardW+1), uintptr(a.cardH+1), 16, 16)
+		if rgn != 0 {
+			if r, _, _ := procSetWindowRgn.Call(a.cardHWND, rgn, 1); r == 0 {
+				procDeleteObject.Call(rgn)
+			} else {
+				a.lastRgnW = a.cardW
+				a.lastRgnH = a.cardH
+				a.cardRgnCalls++
+			}
+		}
+	}
+
+	visChanged := !a.lastCardVisible
+	sizeChanged := a.cardW != a.lastCardW || a.cardH != a.lastCardH
+	dx := x - a.lastCardX
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := y - a.lastCardY
+	if dy < 0 {
+		dy = -dy
+	}
+	posChanged := dx >= 1 || dy >= 1
+	contentChanged := a.cardTitle != a.lastCardTitle ||
+		a.cardBody != a.lastCardBody ||
+		a.cardIsReminder != a.lastCardIsReminder ||
+		sizeChanged
+
+	if visChanged {
+		procSetWindowPos.Call(
+			a.cardHWND,
+			hwndTopmost,
+			uintptr(x), uintptr(y),
+			uintptr(a.cardW), uintptr(a.cardH),
+			swpNoAct|swpShowWin,
+		)
+	} else if sizeChanged {
+		procSetWindowPos.Call(
+			a.cardHWND,
+			0,
+			uintptr(x), uintptr(y),
+			uintptr(a.cardW), uintptr(a.cardH),
+			swpNoZOrder|swpNoAct,
+		)
+	} else if posChanged {
+		procSetWindowPos.Call(
+			a.cardHWND,
+			0,
+			uintptr(x), uintptr(y),
+			0, 0,
+			swpNoZOrder|swpNoAct|swpNoSize,
+		)
+	}
+
+	if contentChanged || visChanged {
+		procInvalidateRect.Call(a.cardHWND, 0, 1)
+		a.cardInvalidateCalls++
+	}
+
+	a.lastCardVisible = true
+	a.lastCardX = x
+	a.lastCardY = y
+	a.lastCardW = a.cardW
+	a.lastCardH = a.cardH
+	a.lastCardTitle = a.cardTitle
+	a.lastCardBody = a.cardBody
+	a.lastCardIsReminder = a.cardIsReminder
 }
 
 func (a *winApp) onTick() {
+	if a.inTick || a.menuOpen || a.exiting {
+		return
+	}
+	a.inTick = true
+	defer func() { a.inTick = false }()
+
 	now := time.Now()
 	dt := now.Sub(a.lastTickTime).Seconds()
 	a.lastTickTime = now
@@ -510,11 +893,40 @@ func (a *winApp) onTick() {
 	}
 
 	a.engine.Step(dt, now)
-	a.renderPetFrame()
+	a.renderPetFrame(false)
 	a.syncCardWindow()
+
+	if a.smokeTest {
+		a.smokeTicks++
+		if a.smokeTicks == 1 && !a.smokeBubbleTriggered {
+			a.smokeBubbleTriggered = true
+			a.engine.ShowBubble("OrbPet GUI smoketest 巡航中 ✨", 450*time.Millisecond, now)
+			a.syncCardWindow()
+		}
+		if a.smokeTicks == 5 && !a.smokeBaselineCaptured {
+			a.smokeBaselineGDI = getGuiResources(grGDIObjects)
+			a.smokeBaselineUser = getGuiResources(grUserObjects)
+			a.smokeBaselineCaptured = true
+		}
+		if a.smokeTicks == 16 && !a.smokeReminderTriggered {
+			a.smokeReminderTriggered = true
+			a.scheduler.TriggerNow(core.ReminderWater, now)
+			a.showReminderCard(core.ReminderWater)
+		}
+		if !a.smokeFinished && a.smokeBaselineCaptured && a.smokeReminderTriggered &&
+			((now.Sub(a.smokeStart) >= 1200*time.Millisecond && a.smokeTicks >= 20) || a.smokeTicks >= 45) {
+			a.smokeFinalGDI = getGuiResources(grGDIObjects)
+			a.smokeFinalUser = getGuiResources(grUserObjects)
+			a.smokeFinished = true
+			procPostQuitMessage.Call(0)
+		}
+	}
 }
 
 func (a *winApp) onHeartbeat() {
+	if a.menuOpen || a.exiting {
+		return
+	}
 	now := time.Now()
 	work := getWorkArea()
 	a.engine.SetBounds(core.WorkBounds{
@@ -523,6 +935,10 @@ func (a *winApp) onHeartbeat() {
 		MaxX: float64(work.Right),
 		MaxY: float64(work.Bottom),
 	})
+
+	if a.smokeTest {
+		return
+	}
 
 	idle := getIdleSeconds()
 	prevSleepy := a.engine.Sleepy
@@ -537,6 +953,9 @@ func (a *winApp) onHeartbeat() {
 }
 
 func (a *winApp) showContextMenu() {
+	if a.menuOpen || a.exiting {
+		return
+	}
 	now := time.Now()
 	a.scheduler.SyncToday(now)
 
@@ -562,13 +981,17 @@ func (a *winApp) showContextMenu() {
 			nextCmd++
 			actions[cmd] = fn
 		}
-		procAppendMenuW.Call(menu, flags, cmd, uintptr(unsafe.Pointer(utf16Ptr(label))))
+		ptr := utf16Ptr(label)
+		procAppendMenuW.Call(menu, flags, cmd, uintptr(unsafe.Pointer(ptr)))
+		runtime.KeepAlive(ptr)
 	}
 	addSep := func(menu uintptr) {
 		procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	}
 	addSub := func(parent uintptr, label string, sub uintptr) {
-		procAppendMenuW.Call(parent, mfPopup|mfString, sub, uintptr(unsafe.Pointer(utf16Ptr(label))))
+		ptr := utf16Ptr(label)
+		procAppendMenuW.Call(parent, mfPopup|mfString, sub, uintptr(unsafe.Pointer(ptr)))
+		runtime.KeepAlive(ptr)
 	}
 
 	curName := ""
@@ -747,7 +1170,7 @@ func (a *winApp) showContextMenu() {
 		addItem(chipMenu, chip.Title(), chip == a.chip, false, func() {
 			a.chip = chip
 			a.renderer.Clear()
-			a.renderPetFrame()
+			a.renderPetFrame(true)
 			a.playSFX("switch")
 			a.saveCurrentSettings()
 		})
@@ -762,7 +1185,7 @@ func (a *winApp) showContextMenu() {
 			a.scale = preset.Value
 			cw, ch := a.computeCanvasDims(a.engine.ActiveSkin)
 			a.engine.SetCanvasSize(cw, ch)
-			a.renderPetFrame()
+			a.renderPetFrame(true)
 			a.saveCurrentSettings()
 		})
 	}
@@ -816,6 +1239,7 @@ func (a *winApp) showContextMenu() {
 		procPostQuitMessage.Call(0)
 	})
 
+	a.menuOpen = true
 	cx, cy, _ := getCursorPos()
 	procSetForegroundWindow.Call(a.petHWND)
 	cmd, _, _ := procTrackPopupMenu.Call(
@@ -828,14 +1252,17 @@ func (a *winApp) showContextMenu() {
 		0,
 	)
 	procPostMessageW.Call(a.petHWND, 0, 0, 0)
+	a.menuOpen = false
+	a.lastTickTime = time.Now()
+
 	if fn, ok := actions[cmd]; ok && fn != nil {
 		fn()
 	}
 }
 
-func petWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+func petWndProc(hwnd, uMsg, wParam, lParam uintptr) uintptr {
 	if app == nil {
-		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		r, _, _ := procDefWindowProcW.Call(hwnd, uMsg, wParam, lParam)
 		return r
 	}
 	switch uMsg {
@@ -844,6 +1271,13 @@ func petWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 			app.onTick()
 		} else if wParam == timerHeartbeatID {
 			app.onHeartbeat()
+		}
+		return 0
+
+	case wmSmokeTimeout:
+		if app.smokeTest {
+			app.smokeTimedOut = true
+			procPostQuitMessage.Call(0)
 		}
 		return 0
 
@@ -871,7 +1305,7 @@ func petWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 				dt := now.Sub(app.lastDragTime).Seconds()
 				app.lastDragTime = now
 				app.engine.OnDragMove(float64(cx), float64(cy), dt)
-				app.renderPetFrame()
+				app.renderPetFrame(false)
 			}
 		}
 		return 0
@@ -897,7 +1331,7 @@ func petWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmTrayCallback:
-		switch uint32(lParam) {
+		switch lParam & 0xFFFF {
 		case wmRButtonUp:
 			app.showContextMenu()
 		case wmLButtonUp:
@@ -908,17 +1342,19 @@ func petWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDestroy:
-		procPostQuitMessage.Call(0)
+		if !app.exiting {
+			procPostQuitMessage.Call(0)
+		}
 		return 0
 	}
 
-	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+	r, _, _ := procDefWindowProcW.Call(hwnd, uMsg, wParam, lParam)
 	return r
 }
 
-func cardWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+func cardWndProc(hwnd, uMsg, wParam, lParam uintptr) uintptr {
 	if app == nil {
-		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		r, _, _ := procDefWindowProcW.Call(hwnd, uMsg, wParam, lParam)
 		return r
 	}
 	switch uMsg {
@@ -950,20 +1386,27 @@ func cardWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 				titleRc := rect{Left: 14, Top: 12, Right: rc.Right - 14, Bottom: 36}
 				tPtr := utf16Ptr(app.cardTitle)
 				procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(tPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&titleRc)), dtLeft|dtNoPrefix)
+				runtime.KeepAlive(tPtr)
 
 				procSetTextColor.Call(hdc, rgbColor(236, 242, 248))
 				procSelectObject.Call(hdc, app.fontBody)
 				bodyRc := rect{Left: 14, Top: 38, Right: rc.Right - 14, Bottom: 82}
 				bPtr := utf16Ptr(app.cardBody)
 				procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(bPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&bodyRc)), dtLeft|dtWordBreak|dtNoPrefix)
-				procSelectObject.Call(hdc, oldFont)
+				runtime.KeepAlive(bPtr)
+				if oldFont != 0 {
+					procSelectObject.Call(hdc, oldFont)
+				}
 			} else {
 				procSetTextColor.Call(hdc, rgbColor(242, 247, 252))
 				oldFont, _, _ := procSelectObject.Call(hdc, app.fontBody)
 				bodyRc := rect{Left: 14, Top: 14, Right: rc.Right - 14, Bottom: rc.Bottom - 10}
 				bPtr := utf16Ptr(app.cardBody)
 				procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(bPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&bodyRc)), dtLeft|dtWordBreak|dtNoPrefix)
-				procSelectObject.Call(hdc, oldFont)
+				runtime.KeepAlive(bPtr)
+				if oldFont != 0 {
+					procSelectObject.Call(hdc, oldFont)
+				}
 			}
 
 			procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -1007,6 +1450,6 @@ func cardWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		}
 	}
 
-	r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+	r, _, _ := procDefWindowProcW.Call(hwnd, uMsg, wParam, lParam)
 	return r
 }

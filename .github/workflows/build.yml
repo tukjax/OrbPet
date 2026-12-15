@@ -56,6 +56,10 @@ jobs:
         shell: pwsh
         run: .\dist\OrbPet-windows-amd64\OrbPet.exe --selftest
 
+      - name: Run Windows Win32 GUI smoketest
+        shell: pwsh
+        run: .\dist\OrbPet-windows-amd64\OrbPet.exe --gui-smoketest
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:

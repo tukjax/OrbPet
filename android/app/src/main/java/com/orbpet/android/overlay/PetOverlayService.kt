@@ -41,6 +41,8 @@ import com.orbpet.android.data.AppRepository
 import com.orbpet.android.render.SpriteCellCache
 import com.orbpet.android.ui.MainActivity
 import java.util.Calendar
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -61,6 +63,7 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
         private const val NOTIF_ID = 1001
         private const val BASE_SPRITE_DP = 136.0
         private const val BASE_CANVAS_DP = 176.0
+        private const val MIN_FRAME_INTERVAL_NS = 15_000_000L // cap overlay updates to ~60Hz
 
         @Volatile
         var isRunning: Boolean = false
@@ -117,6 +120,9 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
     private var lastShakeMs: Long = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OrbPet-IO").apply { isDaemon = true }
+    }
     private val periodicCheckRunnable = object : Runnable {
         override fun run() {
             if (isRunning && screenInteractive) {
@@ -189,6 +195,9 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
         soundEngine.updateSkinSounds(activeSkin)
 
         createOverlayWindows(canvasDp, spritePx)
+        spriteCache.prepareActiveSkinAsync(activeSkin, ColorChip.parse(settings.colorChip)) {
+            petView?.invalidate()
+        }
         registerScreenReceiver()
 
         isRunning = true
@@ -215,7 +224,7 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
             ACTION_TOGGLE_PAUSE -> {
                 settings.paused = !settings.paused
                 engine.paused = settings.paused
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 updateNotification()
                 notifyStateChanged()
             }
@@ -244,9 +253,10 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
         removeOverlayWindows()
         if (::settings.isInitialized && ::engine.isInitialized) {
             settings.bondScore = engine.bondScore
-            runCatching { repository.saveSettings(settings) }
+            runCatching { repository.saveSettings(settings.copy()) }
         }
-        if (::spriteCache.isInitialized) spriteCache.clearAll()
+        ioExecutor.shutdown()
+        if (::spriteCache.isInitialized) spriteCache.release()
         if (::soundEngine.isInitialized) soundEngine.release()
         notifyStateChanged()
         super.onDestroy()
@@ -254,6 +264,11 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!choreographerActive || !isRunning) return
+
+        if (lastFrameNs != 0L && (frameTimeNanos - lastFrameNs) < MIN_FRAME_INTERVAL_NS) {
+            Choreographer.getInstance().postFrameCallback(this)
+            return
+        }
 
         val dt = if (lastFrameNs == 0L) {
             0.016
@@ -327,8 +342,10 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
             pv.invalidate()
         }
 
+        spriteCache.prepareActiveSkinAsync(activeSkin, chip) {
+            petView?.invalidate()
+        }
         if (playSwitchSound || prevSkinId != activeSkin.id) {
-            spriteCache.clearAll()
             soundEngine.play("switch")
         }
         updateNotification()
@@ -433,14 +450,14 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
             onTapCallback = {
                 engine.onTap(System.currentTimeMillis())
                 settings.bondScore = engine.bondScore
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 soundEngine.play("greet")
                 notifyStateChanged()
             },
             onDoubleTapCallback = {
                 settings.paused = !settings.paused
                 engine.paused = settings.paused
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 engine.showBubble(if (settings.paused) "先休息一下~" else "继续巡航出发 ✨", 2200L)
                 updateNotification()
                 notifyStateChanged()
@@ -504,7 +521,7 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
                 settings.bondScore = engine.bondScore
                 engine.spawnSparks(com.orbpet.android.core.SparkKind.HEART, 8)
                 engine.spawnRing(warm = true)
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 soundEngine.play("reward")
                 hideReminderOverlay()
                 notifyStateChanged()
@@ -512,13 +529,13 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
             onSnooze = {
                 scheduler.snoozeActive(System.currentTimeMillis(), 10 * 60_000L)
                 settings = scheduler.settings
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 hideReminderOverlay()
             },
             onSkipToday = {
                 scheduler.skipToday(System.currentTimeMillis())
                 settings = scheduler.settings
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 hideReminderOverlay()
             }
         ).apply { visibility = View.GONE }
@@ -667,7 +684,7 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
                 lastShakeMs = now
                 engine.onShake(now)
                 settings.bondScore = engine.bondScore
-                repository.saveSettings(settings)
+                saveSettingsAsync()
                 soundEngine.play("cheer")
                 notifyStateChanged()
             }
@@ -675,6 +692,15 @@ class PetOverlayService : Service(), Choreographer.FrameCallback, SensorEventLis
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    private fun saveSettingsAsync() {
+        val snapshot = settings.copy()
+        if (!ioExecutor.isShutdown) {
+            ioExecutor.execute {
+                runCatching { repository.saveSettings(snapshot) }
+            }
+        }
+    }
 
     private fun notifyStateChanged() {
         sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))

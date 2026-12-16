@@ -121,8 +121,20 @@ class SkinAdapter(
             val soundBadge = if (spec.soundsDir.isNotBlank()) " · 自定义音效" else ""
             tvMeta.text = "$dirDesc · ${spec.cols}帧 · $fpsText$soundBadge"
 
-            val thumb = spriteCache.getThumbnail(spec, if (isActive) chip else ColorChip.ORIGINAL, 96)
-            ivThumb.setImageBitmap(thumb)
+            val displayChip = if (isActive) chip else ColorChip.ORIGINAL
+            val thumbTag = "${spec.id}:${displayChip.id}"
+            ivThumb.tag = thumbTag
+            val cached = spriteCache.getCachedThumbnail(spec, displayChip, 96)
+            if (cached != null) {
+                ivThumb.setImageBitmap(cached)
+            } else {
+                ivThumb.setImageDrawable(null)
+                spriteCache.getThumbnailAsync(spec, displayChip, 96) { bmp ->
+                    if (ivThumb.tag == thumbTag && bmp != null) {
+                        ivThumb.setImageBitmap(bmp)
+                    }
+                }
+            }
 
             tvBadge.visibility = if (isActive) View.VISIBLE else View.GONE
             val strokeColor = if (isActive) {

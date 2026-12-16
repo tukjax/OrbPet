@@ -149,7 +149,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         ioExecutor.shutdownNow()
-        spriteCache.clearAll()
+        spriteCache.release()
         super.onDestroy()
     }
 
@@ -353,7 +353,18 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPreviewAndSkinList() {
         val activeSkin = repository.resolveActiveSkin(registry, settings.skinId)
         val chip = ColorChip.parse(settings.colorChip)
-        ivActivePreview.setImageBitmap(spriteCache.getThumbnail(activeSkin, chip, 128))
+        val previewTag = "${activeSkin.id}:${chip.id}"
+        ivActivePreview.tag = previewTag
+        val cachedPreview = spriteCache.getCachedThumbnail(activeSkin, chip, 128)
+        if (cachedPreview != null) {
+            ivActivePreview.setImageBitmap(cachedPreview)
+        } else {
+            spriteCache.getThumbnailAsync(activeSkin, chip, 128) { bmp ->
+                if (ivActivePreview.tag == previewTag && bmp != null) {
+                    ivActivePreview.setImageBitmap(bmp)
+                }
+            }
+        }
         tvActiveSkinName.text = activeSkin.name
 
         val listItems = buildSkinListItems(registry)

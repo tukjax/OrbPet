@@ -6,120 +6,241 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.LruCache
 import com.orbpet.android.core.ColorChip
 import com.orbpet.android.core.PixelEffects
 import com.orbpet.android.core.SkinSpec
+import com.orbpet.android.core.SpriteBudget
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Extracts and caches individual cellSize x cellSize sprite cells via BitmapRegionDecoder,
- * avoiding GPU texture size limits (e.g. 6144px wide sheets) and applying StripGroundShadow / ColorChip once per cell.
+ * Pre-slices the active sprite sheet once on a background thread and serves frames
+ * lock-free from memory on the UI thread (zero main-thread PNG decoding or pixel loops).
  */
 class SpriteCellCache(private val context: Context) {
-    private data class CellCacheKey(
+
+    private class LoadedSkinFrames(
         val skinId: String,
+        val imagePath: String,
         val chipId: String,
-        val row: Int,
-        val frame: Int
+        val rows: Int,
+        val cols: Int,
+        val frames: Array<Array<Bitmap?>>
     )
 
-    private val maxCacheBytes = 24 * 1024 * 1024 // 24 MB
-    private val cellCache = object : LruCache<CellCacheKey, Bitmap>(maxCacheBytes) {
-        override fun sizeOf(key: CellCacheKey, value: Bitmap): Int = value.allocationByteCount
-    }
+    @Volatile
+    private var activeFrames: LoadedSkinFrames? = null
 
     private val thumbCache = LruCache<String, Bitmap>(32)
+    private val loadGeneration = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val workerExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OrbPet-SpriteWorker").apply { isDaemon = true }
+    }
 
-    private var activeSkinId: String = ""
-    private var activeImagePath: String = ""
-    private var activeIsBuiltIn: Boolean = true
-    private var decoder: BitmapRegionDecoder? = null
-    private var sheetWidth: Int = 0
-    private var sheetHeight: Int = 0
-    private val lock = Any()
+    /**
+     * Pure O(1) lock-free memory lookup for PetOverlayView.onDraw().
+     * Falls back safely to the previous loaded skin frames while a new skin/chip loads in background.
+     */
+    fun getCellFast(spec: SkinSpec, row: Int, frame: Int, chip: ColorChip): Bitmap? {
+        val loaded = activeFrames ?: return null
+        val r = row.coerceIn(0, loaded.rows - 1)
+        val c = ((frame % loaded.cols) + loaded.cols) % loaded.cols
+        val rowArr = loaded.frames[r]
+        return rowArr[c]
+    }
+
+    /**
+     * Decodes and pre-slices the active skin sheet in background, applying StripGroundShadow and ColorChip once.
+     */
+    fun prepareActiveSkinAsync(spec: SkinSpec, chip: ColorChip, onReady: () -> Unit) {
+        val current = activeFrames
+        if (current != null &&
+            current.skinId == spec.id &&
+            current.imagePath == spec.imagePath &&
+            current.chipId == chip.id
+        ) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                onReady()
+            } else {
+                mainHandler.post(onReady)
+            }
+            return
+        }
+
+        val gen = loadGeneration.incrementAndGet()
+        workerExecutor.execute {
+            if (gen != loadGeneration.get()) return@execute
+            val loaded = runCatching { decodeAndSliceSheet(spec, chip, gen) }.getOrNull() ?: return@execute
+            if (gen != loadGeneration.get()) return@execute
+            activeFrames = loaded
+            mainHandler.post(onReady)
+        }
+    }
+
+    fun getCachedThumbnail(spec: SkinSpec, chip: ColorChip = ColorChip.ORIGINAL, sizePx: Int = 128): Bitmap? {
+        val key = thumbKey(spec, chip, sizePx)
+        return thumbCache.get(key)?.takeIf { !it.isRecycled }
+    }
+
+    fun getThumbnailAsync(
+        spec: SkinSpec,
+        chip: ColorChip = ColorChip.ORIGINAL,
+        sizePx: Int = 128,
+        onLoaded: (Bitmap?) -> Unit
+    ) {
+        getCachedThumbnail(spec, chip, sizePx)?.let { cached ->
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                onLoaded(cached)
+            } else {
+                mainHandler.post { onLoaded(cached) }
+            }
+            return
+        }
+
+        val key = thumbKey(spec, chip, sizePx)
+        workerExecutor.execute {
+            val existing = thumbCache.get(key)?.takeIf { !it.isRecycled }
+            if (existing != null) {
+                mainHandler.post { onLoaded(existing) }
+                return@execute
+            }
+            val cell = decodeSingleCellDirect(spec, 0, 0, chip)
+            val scaled = if (cell != null) {
+                val bmp = Bitmap.createScaledBitmap(cell, sizePx, sizePx, true)
+                if (bmp != cell) cell.recycle()
+                thumbCache.put(key, bmp)
+                bmp
+            } else {
+                null
+            }
+            mainHandler.post { onLoaded(scaled) }
+        }
+    }
 
     fun clearAll() {
-        synchronized(lock) {
-            cellCache.evictAll()
-            thumbCache.evictAll()
-            decoder?.recycle()
-            decoder = null
-            activeSkinId = ""
-            activeImagePath = ""
-        }
+        loadGeneration.incrementAndGet()
+        activeFrames = null
+        thumbCache.evictAll()
     }
 
-    fun getCell(spec: SkinSpec, row: Int, frame: Int, chip: ColorChip): Bitmap? {
-        val safeRows = max(1, spec.rows)
-        val safeCols = max(1, spec.cols)
-        val clampedRow = row.coerceIn(0, safeRows - 1)
-        val clampedFrame = ((frame % safeCols) + safeCols) % safeCols
-        val key = CellCacheKey(spec.id, chip.id, clampedRow, clampedFrame)
-
-        synchronized(lock) {
-            cellCache.get(key)?.let { if (!it.isRecycled) return it }
-            ensureDecoderLocked(spec) ?: return null
-
-            val cellSize = max(1, spec.cellSize)
-            val maxW = max(1, sheetWidth)
-            val maxH = max(1, sheetHeight)
-            val srcX = (clampedFrame * cellSize).coerceIn(0, max(0, maxW - cellSize))
-            val srcY = (clampedRow * cellSize).coerceIn(0, max(0, maxH - cellSize))
-            val cw = min(cellSize, maxW - srcX)
-            val ch = min(cellSize, maxH - srcY)
-            if (cw <= 0 || ch <= 0) return null
-
-            val opts = BitmapFactory.Options().apply {
-                inScaled = false
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inMutable = true
-            }
-            val rawBitmap = runCatching {
-                decoder?.decodeRegion(Rect(srcX, srcY, srcX + cw, srcY + ch), opts)
-            }.getOrNull() ?: return null
-
-            val mutableBitmap = if (rawBitmap.isMutable && rawBitmap.config == Bitmap.Config.ARGB_8888) {
-                rawBitmap
-            } else {
-                rawBitmap.copy(Bitmap.Config.ARGB_8888, true).also { rawBitmap.recycle() }
-            }
-
-            if (spec.stripGroundShadow || chip != ColorChip.ORIGINAL) {
-                val pixels = IntArray(cw * ch)
-                mutableBitmap.getPixels(pixels, 0, cw, 0, 0, cw, ch)
-                if (spec.stripGroundShadow) {
-                    PixelEffects.stripGroundShadow(pixels, cw, ch)
-                }
-                if (chip != ColorChip.ORIGINAL) {
-                    PixelEffects.applyColorChip(pixels, cw, ch, chip)
-                }
-                mutableBitmap.setPixels(pixels, 0, cw, 0, 0, cw, ch)
-            }
-
-            cellCache.put(key, mutableBitmap)
-            return mutableBitmap
-        }
+    fun clearThumbnails() {
+        thumbCache.evictAll()
     }
 
-    fun getThumbnail(spec: SkinSpec, chip: ColorChip = ColorChip.ORIGINAL, sizePx: Int = 128): Bitmap? {
-        val thumbKey = "${spec.id}:${chip.id}:$sizePx"
-        synchronized(lock) {
-            thumbCache.get(thumbKey)?.let { if (!it.isRecycled) return it }
+    fun release() {
+        clearAll()
+        workerExecutor.shutdownNow()
+    }
+
+    private fun thumbKey(spec: SkinSpec, chip: ColorChip, sizePx: Int): String {
+        return "${spec.id}:${spec.imagePath}:${chip.id}:$sizePx"
+    }
+
+    private fun decodeAndSliceSheet(spec: SkinSpec, chip: ColorChip, gen: Long): LoadedSkinFrames? {
+        val bounds = readImageBounds(spec) ?: return null
+        val origW = bounds.first
+        val origH = bounds.second
+        val sampleSize = SpriteBudget.computeSheetSampleSize(origW, origH)
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inScaled = false
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = sampleSize
         }
-        val cell = decodeSingleCellDirect(spec, 0, 0, chip) ?: return null
-        val scaled = Bitmap.createScaledBitmap(cell, sizePx, sizePx, true)
-        if (scaled != cell) {
-            cell.recycle()
+        val sheet = openInputStream(spec)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        try {
+            if (gen != loadGeneration.get()) return null
+
+            val sw = sheet.width
+            val sh = sheet.height
+            if (sw <= 0 || sh <= 0) return null
+
+            val rows = max(1, spec.rows)
+            val cols = max(1, spec.cols)
+            val scaleX = sw.toDouble() / origW.toDouble()
+            val scaleY = sh.toDouble() / origH.toDouble()
+            val cellW = max(1, (spec.cellSize * scaleX).roundToInt()).coerceAtMost(sw)
+            val cellH = max(1, (spec.cellSize * scaleY).roundToInt()).coerceAtMost(sh)
+            val targetCellW = SpriteBudget.computeTargetCellPx(cellW)
+            val targetCellH = SpriteBudget.computeTargetCellPx(cellH)
+
+            val needPixelPass = spec.stripGroundShadow || chip != ColorChip.ORIGINAL
+            var pixelScratch: IntArray? = null
+            val frames = Array(rows) { arrayOfNulls<Bitmap>(cols) }
+
+            for (r in 0 until rows) {
+                if (gen != loadGeneration.get()) return null
+                val srcY = (r * cellH).coerceIn(0, max(0, sh - cellH))
+                val ch = min(cellH, sh - srcY)
+                for (c in 0 until cols) {
+                    val srcX = (c * cellW).coerceIn(0, max(0, sw - cellW))
+                    val cw = min(cellW, sw - srcX)
+                    if (cw <= 0 || ch <= 0) continue
+
+                    val sliced = Bitmap.createBitmap(sheet, srcX, srcY, cw, ch)
+                    var cell = if (cw != targetCellW || ch != targetCellH) {
+                        val dstW = max(1, (cw * targetCellW.toDouble() / cellW).roundToInt())
+                        val dstH = max(1, (ch * targetCellH.toDouble() / cellH).roundToInt())
+                        Bitmap.createScaledBitmap(sliced, dstW, dstH, true).also {
+                            if (it != sliced) sliced.recycle()
+                        }
+                    } else {
+                        sliced
+                    }
+
+                    if (needPixelPass) {
+                        if (!cell.isMutable || cell.config != Bitmap.Config.ARGB_8888) {
+                            val copy = cell.copy(Bitmap.Config.ARGB_8888, true)
+                            cell.recycle()
+                            cell = copy
+                        }
+                        val pw = cell.width
+                        val ph = cell.height
+                        val needLen = pw * ph
+                        val buf = pixelScratch?.takeIf { it.size >= needLen }
+                            ?: IntArray(needLen).also { pixelScratch = it }
+                        cell.getPixels(buf, 0, pw, 0, 0, pw, ph)
+                        if (spec.stripGroundShadow) {
+                            PixelEffects.stripGroundShadow(buf, pw, ph)
+                        }
+                        if (chip != ColorChip.ORIGINAL) {
+                            PixelEffects.applyColorChip(buf, pw, ph, chip)
+                        }
+                        cell.setPixels(buf, 0, pw, 0, 0, pw, ph)
+                    }
+
+                    cell.prepareToDraw()
+                    frames[r][c] = cell
+                }
+            }
+
+            return LoadedSkinFrames(
+                skinId = spec.id,
+                imagePath = spec.imagePath,
+                chipId = chip.id,
+                rows = rows,
+                cols = cols,
+                frames = frames
+            )
+        } finally {
+            if (!sheet.isRecycled) {
+                sheet.recycle()
+            }
         }
-        synchronized(lock) {
-            thumbCache.put(thumbKey, scaled)
-        }
-        return scaled
     }
 
     private fun decodeSingleCellDirect(spec: SkinSpec, row: Int, frame: Int, chip: ColorChip): Bitmap? {
@@ -163,28 +284,6 @@ class SpriteCellCache(private val context: Context) {
         } finally {
             regionDecoder?.recycle()
         }
-    }
-
-    private fun ensureDecoderLocked(spec: SkinSpec): BitmapRegionDecoder? {
-        if (decoder != null && activeSkinId == spec.id && activeImagePath == spec.imagePath && activeIsBuiltIn == spec.isBuiltIn) {
-            return decoder
-        }
-        decoder?.recycle()
-        decoder = null
-        activeSkinId = spec.id
-        activeImagePath = spec.imagePath
-        activeIsBuiltIn = spec.isBuiltIn
-
-        val bounds = readImageBounds(spec) ?: return null
-        sheetWidth = bounds.first
-        sheetHeight = bounds.second
-
-        decoder = runCatching {
-            openInputStream(spec)?.use { stream ->
-                createRegionDecoder(stream)
-            }
-        }.getOrNull()
-        return decoder
     }
 
     private fun readImageBounds(spec: SkinSpec): Pair<Int, Int>? {

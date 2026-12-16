@@ -122,8 +122,8 @@ class PetOverlayView(
             canvas.drawCircle(cx, cy, (ring.radius * density).toFloat(), ringPaint)
         }
 
-        // 3. Sprite cell bitmap (aspect-fit + optional horizontal mirror)
-        val cell = spriteCache.getCell(spec, eng.row, eng.frame, colorChip)
+        // 3. Sprite cell bitmap (lock-free memory read + aspect-fit + optional horizontal mirror)
+        val cell = spriteCache.getCellFast(spec, eng.row, eng.frame, colorChip)
         if (cell != null && !cell.isRecycled) {
             val cw = cell.width.toFloat().coerceAtLeast(1f)
             val ch = cell.height.toFloat().coerceAtLeast(1f)

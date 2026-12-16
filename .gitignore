@@ -3,8 +3,16 @@ OrbPet.app/
 dist/
 *.exe
 *.zip
+*.apk
+*.aab
 *.dSYM/
 *.o
+
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
 
 # Logs & temporary files
 *.log

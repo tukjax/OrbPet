@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.OrbPet" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/orb_primary</item>
+        <item name="colorOnPrimary">@color/orb_on_primary</item>
+        <item name="android:windowBackground">@color/orb_bg</item>
+        <item name="colorSurface">@color/orb_surface</item>
+        <item name="android:statusBarColor">@color/orb_bg</item>
+        <item name="android:navigationBarColor">@color/orb_bg</item>
+    </style>
+</resources>

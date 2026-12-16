@@ -66,9 +66,40 @@ jobs:
           name: OrbPet-windows-amd64
           path: dist/OrbPet-windows-amd64.zip
 
+  build-android:
+    name: Build Android (Kotlin APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run Android unit tests and build APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease
+
+      - name: Package Android APK
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk dist/OrbPet-android.apk
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrbPet-android
+          path: dist/OrbPet-android.apk
+
   release:
     name: Publish GitHub Release
-    needs: [ build-macos, build-windows ]
+    needs: [ build-macos, build-windows, build-android ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -84,10 +115,16 @@ jobs:
           name: OrbPet-windows-amd64
           path: release-assets
 
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: OrbPet-android
+          path: release-assets
+
       - name: Generate SHA256 checksums
         working-directory: release-assets
         run: |
-          sha256sum OrbPet-macos.zip OrbPet-windows-amd64.zip > SHA256SUMS.txt
+          sha256sum OrbPet-macos.zip OrbPet-windows-amd64.zip OrbPet-android.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -96,19 +133,19 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > release-notes.md <<'NOTES'
-          ## OrbPet 发行版（macOS & Windows）
+          ## OrbPet 发行版（macOS / Windows / Android）
 
-          轻量、原生、零运行时依赖的跨平台桌面悬浮宠物框架，内置两款 100% 原创高清皮肤（**星核球** / **极光晶核**），双端共用开放皮肤包规范。
+          轻量、原生、零运行时依赖的跨平台悬浮桌宠框架，内置两款 100% 原创高清皮肤（**星核球** / **极光晶核**），桌面端与手机端共用开放皮肤包规范。
 
           ### 下载与运行
           - **macOS**：下载 `OrbPet-macos.zip`，解压后将 `OrbPet.app` 拖入「应用程序」或右键「打开」运行。
             > 首次打开若提示未公证开发者，可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -dr com.apple.quarantine OrbPet.app`。
           - **Windows 10/11 (x64)**：下载 `OrbPet-windows-amd64.zip`，完整解压后确保 `OrbPet.exe` 与 `assets/` 在同一目录，双击 `OrbPet.exe` 即可运行（绿色免安装）。
+          - **Android (8.0+)**：下载 `OrbPet-android.apk` 直接安装，授予「显示在其他应用上层」权限后开启顶部开关即可全局悬浮；支持在 App 内直接选择 `.zip` 皮肤包一键导入。
 
-          ### 使用自定义皮肤包（3 步上手）
-          1. 右键桌宠（或菜单栏 / 系统托盘图标）→ **「外观与皮肤 → 打开皮肤文件夹…」**
-          2. 将解压好的皮肤文件夹（含 `skin.json` 或 `pack.json`）放入该目录（注意不要多套一层外层目录）
-          3. 点击 **「外观与皮肤 → 重新加载皮肤」** 即可切换，自定义台词、提醒文案与音效自动生效
+          ### 使用自定义皮肤包（桌面端 3 步 / Android 一键导入）
+          - **桌面端**：右键桌宠 → **「外观与皮肤 → 打开皮肤文件夹…」**，放入解压后的皮肤文件夹（含 `skin.json` 或 `pack.json`），再点击 **「重新加载皮肤」**。
+          - **Android**：打开 OrbPet App → 点击 **「导入皮肤包 (.zip)」** 选择桌面版皮肤 `.zip` 压缩包，自动解压扁平化嵌套目录并立即生效。
 
           详见仓库 [README.md](https://github.com/tukjax/OrbPet#readme)。
           NOTES
@@ -116,6 +153,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             release-assets/OrbPet-macos.zip \
             release-assets/OrbPet-windows-amd64.zip \
+            release-assets/OrbPet-android.apk \
             release-assets/SHA256SUMS.txt \
             --title "OrbPet $TAG" \
             --notes-file release-notes.md

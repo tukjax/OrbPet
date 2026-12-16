@@ -1,0 +1,12 @@
+<resources>
+    <color name="orb_bg">#0D1322</color>
+    <color name="orb_surface">#161F35</color>
+    <color name="orb_surface_alt">#1E2945</color>
+    <color name="orb_primary">#4DA6FF</color>
+    <color name="orb_on_primary">#FFFFFF</color>
+    <color name="orb_text_primary">#F2F6FF</color>
+    <color name="orb_text_secondary">#9FB2D4</color>
+    <color name="orb_stroke">#2C3C62</color>
+    <color name="orb_warning_bg">#2D2218</color>
+    <color name="orb_warning_fg">#FFD08A</color>
+</resources>

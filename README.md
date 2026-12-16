@@ -1,14 +1,15 @@
 # OrbPet
 
-一个轻量、丝滑、跨平台的原生悬浮桌宠框架，同时支持 **macOS（Swift / AppKit）** 与 **Windows 10/11（原生 Win32 / Go，零运行时依赖绿色版）**。
+一个轻量、丝滑、跨平台的原生悬浮桌宠框架，同时支持 **macOS（Swift / AppKit）**、**Windows 10/11（原生 Win32 / Go，零运行时依赖绿色版）** 与 **Android 8.0+（Kotlin 原生悬浮窗）**。
 
 - **原生零依赖，开箱即用**：
   - **macOS**：单文件 `Pet.swift` 原生编译为 `.app`，8-bit sRGB `layer.contents` 直出管线，60Hz 丝滑物理运动与分级重绘。
   - **Windows 10/11**：纯 Go 标准库（`CGO_ENABLED=0`，零第三方依赖）直接调用原生 Win32 `UpdateLayeredWindow` / 系统托盘 / WinMM API，解压即双击 `OrbPet.exe` 运行，无需安装 Python / Electron / .NET 运行时。
+  - **Android 8.0+**：纯 Kotlin 原生 `WindowManager` 悬浮窗 + `BitmapRegionDecoder` 分格解码 + 前台保活服务，直接安装 `OrbPet-android.apk` 即可在桌面与任意 App 上方自由漫游。
 - **内置两款 100% 原创高清皮肤**：
   - `starlight_orb`（星核球）：珠光陶瓷科幻球体 + 双层 3D 全息光环 + 动态表情护目镜（6 方向行 × 24 帧 × 256px）
   - `aurora_prism`（极光晶核）：紫晶-青金多面悬浮晶核 + 环绕星光与晶翼（6 方向行 × 24 帧 × 256px）
-- **双端通用的开放皮肤包体系 & 热重载**：一套皮肤包在 macOS 与 Windows 上完全通用；无需重新编译，放入皮肤文件夹点击「重新加载皮肤」即刻生效，原生支持单皮肤（`skin.json`）、多皮肤合集包（`pack.json`）、单行 GIF 镜像皮肤、自定义台词与自定义音效。
+- **三端通用的开放皮肤包体系 & 热重载**：一套皮肤包在 macOS、Windows 与 Android 上完全通用；桌面端放入皮肤文件夹点「重新加载皮肤」，Android 端直接选择 `.zip` 一键导入（自动处理多余外层嵌套目录），原生支持单皮肤（`skin.json`）、多皮肤合集包（`pack.json`）、单行 GIF 镜像皮肤、自定义台词与自定义音效。
 - **贴心桌面陪伴与健康提醒**：自由漫游 / 跟随鼠标 / 拖拽投掷、14+ 种自主动作、零权限输入节奏感知（专注打字避让、离开打盹、深夜关怀）、喝水与起身定时打卡提醒（支持「已完成 / 稍后 10 分钟 / 今日跳过」）、5 种实时主题配色滤镜。
 
 ---
@@ -19,6 +20,9 @@
 
 - **macOS**：解压 `OrbPet-macos.zip`，将 `OrbPet.app` 拖入「应用程序」或直接双击运行。
 - **Windows 10/11**：解压 `OrbPet-windows-amd64.zip`（确保 `OrbPet.exe` 与同级 `assets/` 目录在一起），双击 `OrbPet.exe` 即可运行。
+- **Android 8.0+**：下载 `OrbPet-android.apk` 直接安装。打开 App 后按提示授予 **「显示在其他应用上层」**（悬浮窗）权限，打开顶部开关即可召唤桌宠。
+  - 交互手势：**点按**打招呼涨羁绊、**双击**暂停/继续、**拖拽**投掷弹跳、**长按**返回控制面板、**摇一摇**触发跳跃欢呼。
+  - 手机端支持点击 **「导入皮肤包 (.zip)」** 直接选择桌面版皮肤压缩包一键导入（自动去除多层嵌套目录），无需手动解压拷贝。
 
 启动后桌宠会悬浮在桌面右下角，并在 **macOS 菜单栏** 或 **Windows 系统托盘** 显示图标。**右键点击桌宠** 或 **右键托盘/菜单栏图标** 即可打开完整菜单（切换外观、主题配色、体型大小、漫游模式、健康提醒与皮肤管理）。
 
@@ -314,6 +318,17 @@ Windows 端位于 `windows/` 目录，采用纯 Go 1.24 标准库（`CGO_ENABLED
 ```
 
 打包产物 `dist/OrbPet-windows-amd64.zip` 内含 `OrbPet.exe`、`assets/`（内置精灵图与音效）、`README.md`、`LICENSE`，发给 Windows 用户解压即用。
+
+### Android 构建与打包（Kotlin / Gradle）
+
+环境要求：JDK 17、Android SDK（Platform 35 & Build-Tools 35.0.0）。
+
+```bash
+# 运行 JVM 单元测试并构建 APK -> dist/OrbPet-android.apk
+./build-android.sh
+```
+
+> 如需使用正式签名，可通过环境变量传入 `ORBPET_KEYSTORE_PATH`、`ORBPET_KEYSTORE_PASSWORD`、`ORBPET_KEY_ALIAS`、`ORBPET_KEY_PASSWORD`；未配置时默认使用 debug 签名以便直接安装测试。
 
 ---
 

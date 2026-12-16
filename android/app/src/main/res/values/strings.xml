@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">OrbPet</string>
+    <string name="notification_channel_name">OrbPet 悬浮桌宠</string>
+    <string name="notification_channel_desc">保持悬浮桌宠在桌面与其它应用上方平滑运行</string>
+</resources>

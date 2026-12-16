@@ -3,7 +3,7 @@ package core
 import "strings"
 
 const (
-	Version              = "1.0.1"
+	Version              = "1.1.0"
 	DefaultBuiltInSkinID = "starlight_orb"
 )
 

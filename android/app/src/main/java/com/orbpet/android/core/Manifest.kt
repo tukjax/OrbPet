@@ -4,7 +4,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object CoreConstants {
-    const val VERSION = "1.1.0"
+    const val VERSION = "1.1.1"
     const val DEFAULT_BUILT_IN_SKIN_ID = "starlight_orb"
 }
 

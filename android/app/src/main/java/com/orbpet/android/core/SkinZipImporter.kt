@@ -12,8 +12,9 @@ data class ZipImportResult(
 )
 
 object SkinZipImporter {
-    private const val MAX_UNPACKED_BYTES = 120L * 1024L * 1024L
-    private const val MAX_ENTRIES = 2048
+    private const val MAX_UNPACKED_MB = 1024L
+    private const val MAX_UNPACKED_BYTES = MAX_UNPACKED_MB * 1024L * 1024L
+    private const val MAX_ENTRIES = 8192
 
     fun importZip(
         zipStream: InputStream,
@@ -101,7 +102,7 @@ object SkinZipImporter {
                             if (read <= 0) break
                             totalBytes += read
                             if (totalBytes > MAX_UNPACKED_BYTES) {
-                                throw IllegalArgumentException("压缩包解压体积超过 120MB 限制")
+                                throw IllegalArgumentException("压缩包解压体积超过 ${MAX_UNPACKED_MB}MB 限制")
                             }
                             fos.write(buffer, 0, read)
                         }
